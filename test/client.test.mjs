@@ -110,6 +110,8 @@ const api = createApi({
 
 /** 把浏览器的 fetch 直通到 api.handle。 */
 const fetchCalls = [];
+/* 让某一条 GET 先吃一次「200 + HTML」：模拟宿主半热重载时路由短暂注销。 */
+let htmlFallbackPath = '';
 /* 客户端半在加载时就把 fetch 绑死了（new Function 的形参），所以换后端要换这个指针。 */
 let activeApi = api;
 async function fetchStub(target, init = {}) {
@@ -118,6 +120,17 @@ async function fetchStub(target, init = {}) {
   for (const [key, value] of parsed.searchParams.entries()) query[key] = value;
   let body;
   if (typeof init.body === 'string' && init.body.length) body = JSON.parse(init.body);
+  if (htmlFallbackPath && parsed.pathname === htmlFallbackPath) {
+    htmlFallbackPath = '';
+    fetchCalls.push({ method: init.method || 'GET', pathname: parsed.pathname, body, query, html: true });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return null;
+      },
+    };
+  }
   fetchCalls.push({ method: init.method || 'GET', pathname: parsed.pathname, body, query });
   const result = await activeApi.handle({
     method: init.method || 'GET',
@@ -177,6 +190,11 @@ const styleTags = [];
 const sessionNodes = [];
 /* 宿主设置面板等模态层（真实 DOM 里是 body 上的 portal）。 */
 const modalNodes = [];
+/* 拖动会在 document 上挂 pointermove / pointerup；测试里用一张事件表模拟。 */
+const documentListeners = new Map();
+function emitDocument(type, event) {
+  for (const listener of [...(documentListeners.get(type) || [])]) listener(event);
+}
 const documentStub = {
   baseURI: 'http://127.0.0.1:19387/',
   body: {},
@@ -184,6 +202,13 @@ const documentStub = {
     appendChild(node) {
       styleTags.push(node);
     },
+  },
+  addEventListener(type, listener) {
+    if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+    documentListeners.get(type).add(listener);
+  },
+  removeEventListener(type, listener) {
+    documentListeners.get(type)?.delete(listener);
   },
   createElement(tag) {
     return { tagName: tag, dataset: {}, textContent: '' };
@@ -636,9 +661,21 @@ await test('项目记忆：可切换工作区，只显示该工作区的条目�
   assert.match(text(), new RegExp(escapeRe(makeT('zh')('projectOnlyHint'))), '缺少「只显示本工作区」的说明');
 
   /* 切到第二个工作区：只显示它的条目，前一个工作区的条目不再出现。 */
+  const stateCallsBefore = fetchCalls.filter((call) => call.pathname === `${API_PREFIX}/state`).length;
+  /* 宿主半热重载窗口：第一条 /state 拿到 200 + HTML（json() 解析失败），客户端应自动重试。 */
+  htmlFallbackPath = `${API_PREFIX}/state`;
   select.props.onChange({ target: { value: WS2 } });
   await settle(16);
   const body = text();
+  assert.equal(
+    fetchCalls.filter((call) => call.pathname === `${API_PREFIX}/state` && call.html).length,
+    1,
+    '路由重挂时 /state 应模拟到一次 200 + HTML',
+  );
+  assert.ok(
+    fetchCalls.filter((call) => call.pathname === `${API_PREFIX}/state` && !call.html).length > stateCallsBefore,
+    '/state 吃到 200 + HTML 后应自动重试，而不是把 HTTP_200 抛到面板',
+  );
   assert.match(body, new RegExp(escapeRe(WS2)), '应显示所选工作区的路径');
   assert.match(body, /第二个工作区条目/, '应显示所选工作区的记忆');
   assert.doesNotMatch(body, /插件安装方式/, '切换后不该再显示上一个工作区的记忆');
@@ -3076,11 +3113,50 @@ await test('前台会话卡：收起为胶囊，展开后只显示本会话已�
     await settle(6);
     assert.equal(nodesByClass(hudHandle.tree, 'dshmem_hud_card').length, 0, '收起后不应保留卡片');
     assert.equal(nodesByClass(hudHandle.tree, 'dshmem_hud_pill').length, 1, '收起后应回到胶囊');
+
+    /* 收起后的胶囊也要能拖：按住移动超过阈值才落位置；这次 click 不能顺带展开。 */
+    const pillButton = nodesByClass(hudHandle.tree, 'dshmem_hud_pill')[0];
+    assert.equal(typeof pillButton?.props?.onPointerDown, 'function', '胶囊应支持按住拖动');
+    const pillNode = {
+      classList: { add() {} },
+      style: {},
+      getBoundingClientRect: () => ({ left: 120, top: 140, width: 140, height: 34 }),
+    };
+    const pillTarget = {
+      closest: (selector) => (selector === '.dshmem_hud' ? pillNode : null),
+    };
+    storage.delete('dsh-memory/session-hud/position');
+    pillButton.props.onPointerDown({
+      button: 0,
+      pointerType: 'mouse',
+      clientX: 150,
+      clientY: 150,
+      currentTarget: pillTarget,
+    });
+    emitDocument('pointermove', { clientX: 190, clientY: 190 });
+    emitDocument('pointerup', {});
+    assert.equal(pillNode.style.left, '160px', '拖胶囊应直写 left');
+    assert.equal(pillNode.style.top, '180px', '拖胶囊应直写 top');
+    assert.deepEqual(
+      JSON.parse(storage.get('dsh-memory/session-hud/position')),
+      { left: 160, top: 180 },
+      '胶囊松手应把位置落进本地存储',
+    );
+    /* 拖动松手后的那次 click 是拖拽的尾巴，不能把卡片顺带展开。 */
+    mini.click(nodesByClass(hudHandle.tree, 'dshmem_hud_pill')[0]);
+    await settle(4);
+    assert.equal(nodesByClass(hudHandle.tree, 'dshmem_hud_card').length, 0, '拖动后的 click 不应展开');
+    await sleep(320);
+    mini.click(nodesByClass(hudHandle.tree, 'dshmem_hud_pill')[0]);
+    await settle(4);
+    assert.equal(nodesByClass(hudHandle.tree, 'dshmem_hud_card').length, 1, '没有移动的点击仍应展开');
   } finally {
     settingsValue.hudWidth = 340;
     settingsValue.hudHeight = 0;
     settingsValue.hudOpacity = 1;
     settingsValue.hudColor = '';
+    storage.delete('dsh-memory/session-hud/position');
+    storage.delete('dsh-memory/session-hud/open');
   }
 });
 
