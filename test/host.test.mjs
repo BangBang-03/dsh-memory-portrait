@@ -204,15 +204,15 @@ check('GLOBAL_KEY 常量正确', () => assert.equal(mod.GLOBAL_KEY, '_global'));
 /*
  * 清单契约：用户装的是整包，宿主只看 package.json 的 engines.dsh。
  * 两处范围漂移过一次——0.2.1-rc.5 被 `<0.2.1-rc.4` 排除，宿主启动时静默跳过 bundle，
- * 市场卡片报“已安装，与当前 dsh 不兼容”。这里把“0.2 版本线整体声明”钉成测试，
+ * 市场卡片报“已安装，与当前 dsh 不兼容”。这里把“0.2 / 0.3 版本线整体声明”钉成测试，
  * 再收窄就必须显式改测试，而不是悄悄把当前桌面版关在门外。
  */
 check('包清单的 DSH 范围两处一致', () => {
   assert.equal(manifest.engines?.dsh, manifest.dsh?.compatibility?.dsh);
 });
 
-check('DSH 兼容范围按 0.2 版本线声明', () => {
-  assert.equal(manifest.engines?.dsh, '>=0.2.0-rc.2 <0.3.0-0');
+check('DSH 兼容范围按 0.2 / 0.3 版本线声明', () => {
+  assert.equal(manifest.engines?.dsh, '>=0.2.0-rc.2 <0.4.0-0');
 });
 
 check('dshReleases 只记合法状态', () => {
